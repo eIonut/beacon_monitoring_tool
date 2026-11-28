@@ -39,6 +39,12 @@ services:
       GOOSE_DBSTRING: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
       GOOSE_MIGRATION_DIR: /migrations
       GOOSE_COMMAND: up
+  fake-target:
+    build:
+      context: .
+      dockerfile: scripts/fake-target/Dockerfile
+    ports:
+      - 9000:9000
 
 volumes:
   pgdata:
