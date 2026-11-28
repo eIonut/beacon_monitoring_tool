@@ -49,7 +49,9 @@ func handleTarget(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(s.Status)
-	fmt.Fprintf(w, "status %d\n", s.Status)
+	if _, err := fmt.Fprintf(w, "status %d\n", s.Status); err != nil {
+	log.Println("write body:", err)
+}
 }
 
 func handleControl(w http.ResponseWriter, r *http.Request) {
@@ -71,7 +73,7 @@ func handleControl(w http.ResponseWriter, r *http.Request) {
 	settings.Location = req.Location
 	mu.Unlock()
 
-	fmt.Println(req.Status, req.DelayMs, req.Location)
+	log.Println(req.Status, req.DelayMs, req.Location)
 }
 
 func isStatusCodeValid(statusCode int) error {
