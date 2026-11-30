@@ -1,4 +1,4 @@
-.PHONY: up down migrate migrate-down migrate-status test build lint
+.PHONY: up down migrate migrate-down migrate-status test build lint seed
 
 up:
 	docker compose up -d --wait postgres adminer
@@ -23,3 +23,6 @@ build:
 
 lint:
 	@echo "not implemented yet"
+
+seed:
+	docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' < scripts/seed.sql
