@@ -1,6 +1,8 @@
 # Beacon backlog
 
-66 tickets in 7 milestones, written against `Beacon_Project_Spec.md` v2.0.
+66 tickets in 7 milestones, written against `Beacon_Project_Spec.md` v2.2.
+The services are TypeScript on Node.js 24 with Express 5 and Drizzle ORM
+(spec section 20). BCN-01 to BCN-07 were first built in Go and then ported.
 Section numbers and requirement IDs (FR, SEC, FE) refer to that spec.
 
 ## How to work the board
@@ -33,23 +35,23 @@ after you start applying. P1 alone is about 142 hours.
 ### BCN-01 Create the repository skeleton
 
 `P1` · 1 h · Depends on: none
-Go module, the folder layout from spec section 16, a Makefile with empty `up`, `down`, `test`, `lint` targets, `.env.example`, README stub.
+TypeScript package in `server/` (`package.json`, strict `tsconfig.json`, ESLint, Vitest), the folder layout from spec section 16, a Makefile with `up`, `down`, `test`, `lint` targets, `.env.example`, README stub.
 
-- [x] `go build ./...` succeeds with three empty `cmd/` programs
+- [x] `npm run build` succeeds with three empty entry points in `server/src/apps/`
 - [x] `.gitignore` excludes `.env`
 
 ### BCN-02 PostgreSQL and migrations in Docker Compose
 
 `P1` · 2 h · Depends on: BCN-01
-Compose file with `postgres` and a one-shot `migrate` service running goose.
+Compose file with `postgres` and a one-shot `migrate` service that applies the drizzle-kit SQL migrations (`server/src/db/migrate.ts`).
 
 - [x] `make up` starts PostgreSQL with a health check
-- [x] `make migrate` applies an empty first migration and is safe to run twice
+- [x] `make migrate` applies the migrations and is safe to run twice
 
-### BCN-03 Continuous integration for Go
+### BCN-03 Continuous integration
 
 `P1` · 1.5 h · Depends on: BCN-01
-GitHub Actions workflow: build, `go vet`, linter, tests, on every push and pull request.
+GitHub Actions workflow: type check, ESLint, Vitest, build, on every push and pull request.
 
 - [x] A failing test fails the workflow
 - [x] Workflow finishes in under five minutes
@@ -57,11 +59,11 @@ GitHub Actions workflow: build, `go vet`, linter, tests, on every push and pull 
 ### BCN-04 Fake target server
 
 `P1` · 1.5 h · Depends on: BCN-01
-`scripts/fake-target`: a tiny HTTP server whose status code and delay you can change at runtime (for example `POST /_control {"status":503,"delay_ms":0}`).
+`server/scripts/fake-target`: a tiny Express server whose status code and delay you can change at runtime (for example `POST /_control {"status":503,"delay_ms":0}`).
 
-- [ ] Runs as a Compose service
-- [ ] Switching to 503 and back takes effect on the next request
-- [ ] Can simulate a timeout and a redirect
+- [x] Runs as a Compose service
+- [x] Switching to 503 and back takes effect on the next request
+- [x] Can simulate a timeout and a redirect
 
 ---
 
@@ -70,30 +72,30 @@ GitHub Actions workflow: build, `go vet`, linter, tests, on every push and pull 
 ### BCN-05 Schema: users, monitors, monitor_state
 
 `P1` · 1.5 h · Depends on: BCN-02
-Migration with the three tables and indexes from spec section 7. A `monitor_state` row is created whenever a monitor is.
+Drizzle schema in `server/src/db/schema.ts` and the generated migration for the three tables, CHECK constraints and indexes from spec section 7. A `monitor_state` row is created whenever a monitor is.
 
-- [ ] Constraints reject an interval of 45 and a timeout of 0
-- [ ] Deleting a monitor deletes its state row
+- [x] Constraints reject an interval of 45 and a timeout of 0
+- [x] Deleting a monitor deletes its state row
 
 ### BCN-06 Seed data
 
 `P1` · 0.5 h · Depends on: BCN-05
-`scripts/seed.sql`: one user, one monitor on the fake target, one on gabrielenache.com. `make seed`.
+`server/scripts/seed.ts` (Drizzle, `onConflictDoNothing`): one user, one monitor on the fake target, one on gabrielenache.com, each with its `monitor_state` row. `make seed`.
 
-- [ ] Running the seed twice does not duplicate rows
+- [x] Running the seed twice does not duplicate rows
 
 ### BCN-07 Address validation
 
 `P1` · 3 h · Depends on: BCN-01 · SEC-1, SEC-2, FR-5
-Package `internal/check`: accept only http and https, ports 80 and 443, and public addresses.
+Module `server/src/check/address.ts`: accept only http and https, ports 80 and 443, and public addresses.
 
-- [ ] Table tests cover loopback, private, link-local, carrier-grade NAT, multicast, unspecified, IPv6 and IPv4-mapped IPv6
-- [ ] `http://169.254.169.254` and `http://[::1]` are rejected
+- [x] Table tests cover loopback, private, link-local, carrier-grade NAT, multicast, unspecified, IPv6 and IPv4-mapped IPv6
+- [x] `http://169.254.169.254` and `http://[::1]` are rejected
 
-### BCN-08 Safe dialer and redirect policy
+### BCN-08 Safe HTTP agent and redirect policy
 
 `P1` · 3 h · Depends on: BCN-07 · SEC-1, FR-11
-Validate inside the dialer and connect to the validated address. Follow at most 5 redirects, validating each hop.
+An undici `Agent` whose `connect: { lookup }` option validates every resolved address and connects to the one it validated (no second DNS lookup). Follow at most 5 redirects by hand (undici follows none unless you add its redirect interceptor), validating each hop.
 
 - [ ] A redirect from the fake target to `127.0.0.1` is refused with `blocked_address`
 - [ ] A sixth redirect yields `too_many_redirects`
@@ -109,15 +111,15 @@ The function from spec section 8.2: timeout, 64 KB cap, `response_ms`, error cla
 ### BCN-10 Scheduler claim loop
 
 `P1` · 2 h · Depends on: BCN-05 · FR-8
-The SQL from spec section 8.1, run every second.
+The SQL from spec section 8.1, run every second with ``db.execute(sql`…`)``.
 
 - [ ] A monitor is claimed once per interval
 - [ ] After the checker has been stopped for ten minutes, each monitor is checked once, not ten times
 
-### BCN-11 Worker pool with per-host limit
+### BCN-11 Check concurrency with per-host limit
 
 `P1` · 2.5 h · Depends on: BCN-09
-Bounded pool (default 50) and at most 2 concurrent checks per host.
+At most 50 checks in flight and at most 2 per host. Write a small async semaphore yourself (no thread pool in Node: the checks are I/O on one event loop).
 
 - [ ] 100 monitors on one slow host never exceed 2 in flight
 - [ ] A full queue slows the scheduler; nothing is dropped
@@ -125,7 +127,7 @@ Bounded pool (default 50) and at most 2 concurrent checks per host.
 ### BCN-12 Checker program
 
 `P1` · 2 h · Depends on: BCN-10, BCN-11
-`cmd/checker`: configuration from environment, JSON logs, graceful shutdown, results logged.
+`server/src/apps/checker`: configuration from environment (validated with Zod), JSON logs with pino, graceful shutdown on SIGTERM, results logged.
 
 - [ ] `make up` logs one result per seeded monitor per interval
 - [ ] SIGTERM lets in-flight checks finish, then exits within 10 s
@@ -152,7 +154,7 @@ One broker in KRaft mode, auto-create off, a `kafka-init` service that creates t
 ### BCN-15 Event types and producer helper
 
 `P1` · 2 h · Depends on: BCN-14
-`internal/events`: Go types for the three payloads, JSON encoding with `schema_version`, a producer with idempotence and `acks=all`.
+`server/src/events`: Zod schemas and TypeScript types for the three payloads, JSON encoding with `schema_version`, a producer (`@confluentinc/kafka-javascript`) with idempotence and `acks=all`.
 
 - [ ] Encoding then decoding returns the same value for every type
 - [ ] An unknown `schema_version` is rejected by the decoder
@@ -176,7 +178,7 @@ Shared loop: manual commit after the handler succeeds, skip and count unparseabl
 ### BCN-18 Schema: rollups and processed events
 
 `P1` · 1 h · Depends on: BCN-05
-Migration for `rollups_minute`, `rollups_day`, `processed_events`.
+Drizzle tables and a generated migration for `rollups_minute`, `rollups_day`, `processed_events`.
 
 - [ ] Primary keys match spec section 7
 
@@ -191,7 +193,7 @@ Consumer `beacon.rollup`, steps from spec section 8.3.
 ### BCN-20 Integration test harness
 
 `P1` · 3 h · Depends on: BCN-17
-Tests start real Kafka and PostgreSQL in containers and tear them down.
+Vitest integration tests start real Kafka and PostgreSQL with Testcontainers and tear them down.
 
 - [ ] One command runs the integration tests locally and in CI
 
@@ -209,7 +211,7 @@ Reset the `beacon.rollup` group to the start and replay.
 ### BCN-22 Schema: incidents, outbox, channels, notifications
 
 `P1` · 1 h · Depends on: BCN-05
-Migration from spec section 7, including the partial unique index for one open incident.
+Drizzle tables and a generated migration from spec section 7, including the partial unique index for one open incident (`uniqueIndex(...).where(...)`).
 
 - [ ] Inserting a second open incident for a monitor fails
 
@@ -225,7 +227,7 @@ A pure function: current state plus event gives new state plus actions. Table fr
 ### BCN-24 Incident detector
 
 `P1` · 3 h · Depends on: BCN-17, BCN-22, BCN-23
-Consumer `beacon.incident`: row lock on `monitor_state`, apply the machine, write incident and outbox row in one transaction.
+Consumer `beacon.incident`: row lock on `monitor_state` (`.for('update')` inside `db.transaction`), apply the machine, write incident and outbox row in one transaction.
 
 - [ ] Stale and duplicate events are ignored
 - [ ] Events for a paused or deleted monitor are skipped
@@ -243,12 +245,12 @@ Loop from spec section 8.5.
 `P1` · 2 h · Depends on: BCN-01
 Email, Slack, Discord and custom bodies from spec section 12, for opened, resolved and test.
 
-- [ ] Golden-file tests for all twelve combinations
+- [ ] Golden-file tests for all twelve combinations (Vitest `toMatchFileSnapshot`)
 
 ### BCN-27 Senders
 
 `P1` · 2.5 h · Depends on: BCN-08, BCN-26 · SEC-6, SEC-9
-SMTP sender and webhook sender (5 s timeout, safe dialer, 2xx is success).
+SMTP sender (Nodemailer) and webhook sender (undici, 5 s timeout, the safe agent from BCN-08, 2xx is success).
 
 - [ ] A webhook to a private address is refused
 - [ ] Webhook URLs never appear in logs
@@ -292,13 +294,14 @@ Duplicate delivery, out-of-order events, and killing each consumer mid-message.
 ### BCN-32 Schema: sessions and status pages
 
 `P1` · 0.5 h · Depends on: BCN-05
+Drizzle tables and a generated migration for `sessions` and `status_pages` from spec section 7.
 
 - [ ] Session tokens are stored hashed
 
 ### BCN-33 API skeleton
 
 `P1` · 2 h · Depends on: BCN-01
-`cmd/api`: router, JSON error format and codes from spec section 9, origin check, request logging, `/healthz`.
+`server/src/apps/api` and `server/src/http`: Express 5 app, routers, JSON error middleware with the codes from spec section 9, origin check, request logging (pino), `/healthz`.
 
 - [ ] Unknown routes return the JSON 404
 - [ ] A state-changing request with a foreign `Origin` returns 403
@@ -306,7 +309,7 @@ Duplicate delivery, out-of-order events, and killing each consumer mid-message.
 ### BCN-34 Accounts and sessions
 
 `P1` · 4 h · Depends on: BCN-32, BCN-33 · FR-1 to FR-3a, SEC-5, SEC-8
-Register, login, logout, change password, session middleware, rate limit.
+Register, login, logout, change password (argon2id), session middleware, rate limit (`express-rate-limit`). Request bodies validated with Zod.
 
 - [ ] Cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` when configured
 - [ ] Wrong password and unknown email give the same response
@@ -342,10 +345,10 @@ List, create, read, edit, delete, pause, resume, with the monitor object from sp
 ### BCN-38 Next.js scaffold
 
 `P1` · 3 h · Depends on: BCN-33
-App in `web/`: Tailwind with the tokens from spec section 11, layout and navigation, `/api` rewrite, redirect to `/login` when signed out.
+App in `ui/` (its own package): Tailwind with the tokens from spec section 11, layout and navigation, `/api` rewrite, redirect to `/login` when signed out.
 
 - [ ] Navigation matches the design canvas at desktop and phone width
-- [ ] `web` runs in Compose
+- [ ] `ui` runs in Compose
 
 ### BCN-39 Sign-in and register screens
 
@@ -413,7 +416,7 @@ Production Compose file, Caddy with HTTPS, deploy to a server, nightly database 
 ### BCN-64 Playwright setup
 
 `P1` · 3 h · Depends on: BCN-39, BCN-04
-Add `@playwright/test` to `web/`; config in `web/playwright.config.ts`, specs in `web/e2e/`. Tests run against the real Compose stack. Sign in once in a setup project and reuse the session. Trace on first retry, screenshot on failure. CI job starts the stack, runs the tests, uploads report and traces.
+Add `@playwright/test` to `ui/`; config in `ui/playwright.config.ts`, specs in `ui/e2e/`. Tests run against the real Compose stack. Sign in once in a setup project and reuse the session. Trace on first retry, screenshot on failure. CI job starts the stack, runs the tests, uploads report and traces.
 
 - [ ] `make e2e` runs the suite locally against the running stack
 - [ ] One smoke test passes: sign in and see the dashboard
@@ -510,14 +513,14 @@ Spec section 8.8.
 ### BCN-55 Metrics
 
 `P2` · 2.5 h · Depends on: BCN-37
-Prometheus endpoint on the internal port with the metrics in spec section 15.
+Prometheus endpoint (prom-client) on the internal port with the metrics in spec section 15.
 
 - [ ] Consumer lag is visible per group
 
 ### BCN-56 Graceful shutdown audit
 
 `P1` · 2 h · Depends on: BCN-37
-All three Go services.
+All three Node services: stop taking work, finish in-flight work, commit offsets, close the Kafka client and the `pg` pool.
 
 - [ ] Each exits within 10 s of SIGTERM with no half-processed message
 

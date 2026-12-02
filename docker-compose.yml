@@ -27,22 +27,20 @@ services:
         condition: service_healthy
 
   migrate:
-    image: ghcr.io/kukymbr/goose-docker:3.26.0
+    build:
+      context: ./server
+      target: migrate
     profiles: ["tools"]
     depends_on:
       postgres:
         condition: service_healthy
-    volumes:
-      - ./migrations:/migrations:ro
     environment:
-      GOOSE_DRIVER: postgres
-      GOOSE_DBSTRING: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
-      GOOSE_MIGRATION_DIR: /migrations
-      GOOSE_COMMAND: up
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
   fake-target:
     build:
-      context: .
-      dockerfile: scripts/fake-target/Dockerfile
+      context: ./server
+      target: fake-target
     ports:
       - 9000:9000
 
