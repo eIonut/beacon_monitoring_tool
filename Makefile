@@ -1,4 +1,4 @@
-.PHONY: up down migrate migrate-down migrate-status test build lint seed
+.PHONY: up down migrate migrate-generate seed test typecheck build lint
 
 up:
 	docker compose up -d --wait postgres adminer
@@ -6,23 +6,25 @@ up:
 down:
 	docker compose down
 
+# Apply pending migrations from server/migrations/ (safe to run twice).
 migrate:
-	docker compose run --rm migrate
+	docker compose run --rm --build migrate
 
-migrate-down:
-	docker compose run --rm -e GOOSE_COMMAND=down migrate
-
-migrate-status:
-	docker compose run --rm -e GOOSE_COMMAND=status migrate
-
-test:
-	go test ./...
-
-build: 
-	go build ./...
-
-lint:
-	@echo "not implemented yet"
+# Turn changes in server/src/db/schema.ts into a new SQL migration.
+migrate-generate:
+	npm --prefix server run db:generate
 
 seed:
-	docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' < scripts/seed.sql
+	docker compose run --rm --build migrate node dist/scripts/seed.js
+
+test:
+	npm --prefix server test
+
+typecheck:
+	npm --prefix server run typecheck
+
+build:
+	npm --prefix server run build
+
+lint:
+	npm --prefix server run lint

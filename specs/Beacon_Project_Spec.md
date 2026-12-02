@@ -1,6 +1,10 @@
 # Beacon: project specification
 
-Version 2.1, 11 November 2026. Author: Gabriel Enache.
+Version 2.2, 2 December 2026. Author: Gabriel Enache.
+
+Changes in 2.2: the backend moves from Go to TypeScript on Node.js 24 with
+Express 5, Drizzle ORM and drizzle-kit migrations (sections 5, 7, 14, 16, 17,
+20, 21). Behaviour, data model, API and events are unchanged.
 
 Beacon checks websites and APIs from the outside on a schedule, opens an incident
 when one stops answering, sends an alert, and publishes a public status page.
@@ -26,8 +30,9 @@ when one stops answering, sends an alert, and publishes a public status page.
 3. Show live state and history in a dashboard.
 4. Publish a public status page that needs no sign-in.
 5. Run the whole system with one command: `docker compose up`.
-6. Give you real answers to interview questions on Go concurrency, Kafka
-   delivery guarantees, PostgreSQL modelling, Next.js rendering and client
+6. Give you real answers to interview questions on Node.js and Express (the
+   event loop, async concurrency limits, graceful shutdown), Kafka delivery
+   guarantees, PostgreSQL modelling and locking, Next.js rendering and client
    state with Zustand.
 
 ### Non-goals for version 1
@@ -177,12 +182,12 @@ A visitor (no account) can open the public status page and nothing else.
 ## 5. Architecture
 
 ```
- browser ──HTTPS──> reverse proxy ──/api/*──> api (Go) ──> PostgreSQL
+ browser ──HTTPS──> reverse proxy ──/api/*──> api (Express) ──> PostgreSQL
                          │                      │  ^
                          └──everything else──>  │  └── SSE to browser
-                              web (Next.js) ────┘  (server-side fetches to api)
+                              ui (Next.js) ─────┘  (server-side fetches to api)
 
- checker (Go) ──check.results──> Kafka ──> worker: rollup writer ──> PostgreSQL
+ checker (Node) ──check.results──> Kafka ──> worker: rollup writer ──> PostgreSQL
                                        ├──> worker: incident detector ──> PostgreSQL (+ outbox)
                                        └──> api: live gateway ──> SSE
  worker: outbox relay ──incident.events──> Kafka ──> worker: notifier ──> email / webhooks
@@ -193,16 +198,18 @@ A visitor (no account) can open the public status page and nothing else.
 
 | Service | Language | Port | Responsibility |
 | --- | --- | --- | --- |
-| `checker` | Go | none | Scheduler plus bounded worker pool; publishes check results |
-| `worker` | Go | none | Rollup writer, incident detector, outbox relay, notifier, retention job |
-| `api` | Go | 8080 | REST API, sessions, live gateway (Server-Sent Events) |
-| `web` | Next.js 16, TypeScript | 3000 | Dashboard and public status page |
+| `checker` | TypeScript, Node.js | none | Scheduler plus bounded check concurrency; publishes check results |
+| `worker` | TypeScript, Node.js | none | Rollup writer, incident detector, outbox relay, notifier, retention job |
+| `api` | TypeScript, Node.js, Express 5 | 8080 | REST API, sessions, live gateway (Server-Sent Events) |
+| `ui` | Next.js 16, TypeScript | 3000 | Dashboard and public status page |
 | `postgres` | PostgreSQL 16+ | 5432 | System of record |
 | `kafka` | Apache Kafka, KRaft mode, one broker | 9092 | Event log |
 | `mail` (dev only) | Local SMTP catcher | 1025 | Shows outgoing email in a browser |
-| `proxy` (prod only) | Caddy | 443 | HTTPS, routes `/api/*` to `api`, the rest to `web` |
+| `proxy` (prod only) | Caddy | 443 | HTTPS, routes `/api/*` to `api`, the rest to `ui` |
 
-`checker`, `worker` and `api` share one Go module with three `cmd/` entry points.
+`checker`, `worker` and `api` share one TypeScript package with three entry
+points in `server/src/apps/`, built from one multi-stage `server/Dockerfile`
+with a target per service. The Next.js app is a separate package in `ui/`.
 
 ### Same origin everywhere
 
@@ -308,6 +315,12 @@ wait on the first message without blocking a later one that is due sooner.
 ## 7. Data model (PostgreSQL)
 
 All timestamps are `timestamptz` in UTC. All IDs are UUIDs.
+
+The tables are declared with Drizzle in `server/src/db/schema.ts`;
+`drizzle-kit generate` writes the SQL migrations into `server/migrations/`. Column names stay
+snake_case in the database (camelCase in TypeScript), so the SQL below and in
+section 8 is what the migrations produce, CHECK constraints and partial indexes
+included.
 
 ```sql
 CREATE TABLE users (
@@ -464,9 +477,15 @@ WHERE m.id = due.id
 RETURNING m.id, m.url, m.timeout_s, m.expected_status;
 ```
 
-Send each returned monitor to the worker pool. Defaults: 50 workers, at most
-2 concurrent checks per host. If the pool's queue is full, the scheduler waits;
-it never drops a claimed monitor silently.
+The `UPDATE … FROM` with a CTE is clearer as SQL than as a query builder chain;
+run it with Drizzle's `sql` template (``db.execute(sql`…`)``), which still
+parameterises values.
+
+Hand each returned monitor to the check runner. Defaults: at most 50 checks in
+flight and at most 2 concurrent checks per host. Node runs checks concurrently on
+one thread because they are I/O; the limits are semaphores, not threads. If the
+runner is full, the scheduler waits (`await`s a free slot); it never drops a
+claimed monitor silently.
 
 ### 8.2 Checker: one check
 
@@ -934,11 +953,12 @@ prefix "Test:".
 | `PUBLIC_BASE_URL` | api, worker | `https://beacon.example` |
 | `SESSION_COOKIE_SECURE` | api | `true` (false only in local development) |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | worker, api | `mail`, `1025`, empty, empty, `alerts@beacon.example` |
-| `CHECKER_WORKERS` | checker | `50` |
+| `CHECKER_CONCURRENCY` | checker | `50` |
 | `CHECKER_PER_HOST` | checker | `2` |
-| `API_ADDR`, `METRICS_ADDR` | api | `:8080`, `:9090` |
-| `API_INTERNAL_URL` | web | `http://api:8080` |
-| `LOG_LEVEL` | all Go services | `info` |
+| `API_PORT`, `METRICS_PORT` | api | `8080`, `9090` |
+| `API_INTERNAL_URL` | ui | `http://api:8080` |
+| `LOG_LEVEL` | api, worker, checker | `info` |
+| `NODE_ENV` | api, worker, checker, ui | `production` in images, `development` locally |
 
 ---
 
@@ -968,48 +988,55 @@ Targets to test against, not measured results.
 
 ```
 beacon/
-  cmd/
-    api/  checker/  worker/
-  internal/
-    check/      HTTP check, address validation
-    schedule/   claim loop, worker pool
-    events/     event types, producer and consumer helpers
-    incident/   state machine
-    rollup/     minute and day aggregation
-    outbox/     relay
-    notify/     senders, message templates, retry tiers
-    store/      queries (generated) and migrations
-    httpapi/    routes, sessions, live gateway
-  web/          Next.js app
+  server/       backend: one TypeScript package, three services
+    src/
+      apps/
+        api/  checker/  worker/  entry points (main.ts)
+      check/      HTTP check, address validation
+      schedule/   claim loop, check concurrency and per-host limit
+      events/     event types (Zod), producer and consumer helpers
+      incident/   state machine
+      rollup/     minute and day aggregation
+      outbox/     relay
+      notify/     senders, message templates, retry tiers
+      db/         Drizzle schema, client, migration runner
+      http/       Express app, routes, sessions, live gateway
+    migrations/   SQL generated by drizzle-kit from src/db/schema.ts
+    scripts/
+      seed.ts         one user, two monitors, one email channel
+      fake-target/    tiny Express server whose status code you can switch
+    Dockerfile    one multi-stage build, a target per service
+    drizzle.config.ts
+    package.json  tsconfig.json  eslint.config.js  vitest.config.ts
+  ui/           Next.js app, its own package and Dockerfile
     e2e/        Playwright specs
     playwright.config.ts
-  migrations/
   deploy/
-    docker-compose.yml        local: everything
     docker-compose.prod.yml   production overrides
     Caddyfile
-  scripts/
-    seed.sql                  one user, two monitors, one email channel
-    fake-target/              tiny server whose status code you can switch
-  .github/workflows/ci.yml
-  .env.example
+  specs/
+  .github/workflows/ci.yml    one job per package
+  docker-compose.yml          local: everything
+  .env.example                one env file for all services
   Makefile                    up, down, migrate, seed, test, lint, e2e
   README.md
 ```
 
 Compose services: `postgres`, `kafka`, `kafka-init`, `migrate`, `mail`,
-`checker`, `worker`, `api`, `web`. Each long-running service has a health
-check. Go images are multi-stage builds on a minimal base, running as a
-non-root user.
+`checker`, `worker`, `api`, `ui`. Each long-running service has a health
+check. Node images are multi-stage builds (compile TypeScript, then copy `dist/`
+and production dependencies onto `node:24-slim`), running as the non-root
+`node` user. Node ignores SIGTERM as PID 1 unless the program handles it, so
+every service installs its own signal handlers.
 
-`scripts/fake-target` matters: it is how you make a monitor fail on demand in
+`server/scripts/fake-target` matters: it is how you make a monitor fail on demand in
 development, tests and the demo video.
 
 ### Working method
 
 - One branch and one pull request per ticket, even working alone.
-- CI must pass before merging: Go tests, lint, Vitest, type check, and the
-  Playwright suite once it exists.
+- CI must pass before merging: type check, ESLint, Vitest (server and ui),
+  and the Playwright suite once it exists.
 - Conventional commit messages with the requirement ID, for example
   `feat(incident): open after threshold (FR-13)`.
 
@@ -1019,12 +1046,12 @@ development, tests and the demo video.
 
 | Level | What | How |
 | --- | --- | --- |
-| Unit | State machine, address validation, retry tiers, rollup maths, message templates | Go table-driven tests |
-| Integration | Each consumer against real Kafka and PostgreSQL | Containers started by the test run |
+| Unit | State machine, address validation, retry tiers, rollup maths, message templates | Vitest table tests (`it.each`) |
+| Integration | Each consumer against real Kafka and PostgreSQL | Testcontainers, started and stopped by the test run |
 | Duplicate delivery | Feed each consumer the same event twice | Same database state, one alert |
 | Out-of-order and stale | Feed an older `checked_at` after a newer one | Ignored by the detector |
 | Crash recovery | Kill a consumer mid-message, restart | No lost incident; no duplicate from redelivery |
-| API | Auth, ownership (404 for others' objects), validation errors | HTTP tests against a test database |
+| API | Auth, ownership (404 for others' objects), validation errors | Supertest against the Express app and a test database |
 | Frontend unit and component | Store updates, form validation, row rendering in each display state, chart maths | Vitest and Testing Library, in watch mode while developing |
 | Browser | Sign-in, monitor flows, alert channels, signed-out status page, phone viewport, keyboard-only flow | Playwright against the running Compose stack |
 | End to end | Add monitor on the fake target, switch it to 503, see the row turn Down live, the incident, the alert email and the recovery | One Playwright spec in CI, with a longer timeout |
@@ -1051,7 +1078,7 @@ sixteen weeks, not six. Each milestone ends with something you can show.
 ### Milestone 1: checker and database
 
 - `make up` starts PostgreSQL and the checker; migrations run.
-- Monitors from `seed.sql` are checked on schedule and logged.
+- Monitors from `server/scripts/seed.ts` are checked on schedule and logged.
 - Running two checker containers never checks a monitor twice in one interval.
 - Address validation rejects `http://127.0.0.1`, `http://10.0.0.1`,
   `http://169.254.169.254`, `http://[::1]` and a redirect to any of them.
@@ -1096,7 +1123,7 @@ sixteen weeks, not six. Each milestone ends with something you can show.
 
 ### Milestone 6: hardening and presentation
 
-- All three Go services shut down cleanly on SIGTERM.
+- All three Node services shut down cleanly on SIGTERM.
 - Load test run; its numbers are in the README.
 - README: problem, architecture diagram, one-command start, decisions and
   trade-offs, what you would do next.
@@ -1121,14 +1148,21 @@ Check that each library is still maintained before you commit to it.
 
 | Area | Default | Why |
 | --- | --- | --- |
-| Go Kafka client | franz-go | Pure Go, supports manual commits and partition pausing |
-| Go HTTP router | Standard library `net/http` | Method and path patterns are built in |
-| Database access | `pgx` with `sqlc` | You write SQL, it generates typed Go |
-| Migrations | goose | Plain SQL files |
-| Password hashing | argon2id | Current recommended default |
+| Runtime and language | Node.js 24 LTS, TypeScript in strict mode, ES modules | One language from database to browser |
+| HTTP framework | Express 5 | The most common Node framework; version 5 sends rejected async handlers to the error middleware |
+| Database access | Drizzle ORM on node-postgres (`pg`) | Typed queries that read like SQL: `FOR UPDATE SKIP LOCKED`, `ON CONFLICT … DO UPDATE` and row locks without raw strings |
+| Migrations | drizzle-kit | Generates plain SQL files from `server/src/db/schema.ts`, CHECK constraints and partial indexes included; `server/src/db/migrate.ts` applies them |
+| Validation | Zod | One schema for API bodies, Kafka payloads and web forms |
+| Kafka client | `@confluentinc/kafka-javascript` | Maintained by Confluent on librdkafka; idempotent producer, manual commits, partition pause; KafkaJS-style API. KafkaJS itself is no longer maintained |
+| Outbound HTTP (checks, webhooks) | undici | Its `connect` options let you validate the resolved address and connect to it; redirects are followed by hand |
+| Password hashing | argon2id (`argon2` package) | Current recommended default |
+| Rate limiting | `express-rate-limit` | Per-address limits on the auth routes (SEC-5) |
+| Logging | pino | Fast structured JSON logs |
+| Metrics | prom-client | Prometheus format |
+| Service tests | Vitest, Supertest, Testcontainers | Same test runner as the web app; real Kafka and PostgreSQL in integration tests |
 | Event encoding | JSON with `schema_version` | Readable; mention Protobuf as the next step |
 | Reliable publish | Outbox table | Simpler to explain than Kafka transactions |
-| Email | SMTP | Works with a local catcher and any provider |
+| Email | SMTP with Nodemailer | Works with a local catcher and any provider |
 | Styling | Tailwind CSS | You already use it |
 | Forms | React Hook Form and Zod | You already use them |
 | Server state | TanStack Query | Clear split from the Zustand store |
@@ -1146,7 +1180,9 @@ Plan extra time for these. Each is also an interview story.
 
 1. **Address validation that cannot be bypassed.** Redirects, IPv6 forms and a
    DNS answer that changes between validation and connection all need
-   handling. Validate inside the dialer.
+   handling. Validate inside the connection's own DNS lookup (an undici
+   `Agent` with a custom `connect` lookup), so the socket goes to the address
+   you checked, and follow redirects yourself.
 2. **Exactly one incident.** The partial unique index is the safety net; the
    row lock on `monitor_state` is what makes the logic correct.
 3. **Waiting in a Kafka consumer.** Retry delays longer than the poll interval
